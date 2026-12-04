@@ -4567,6 +4567,10 @@ class Service:
         self.before_load_strict = False                  # #1997: refuse (503) whenever it fails
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
+        self.comfy_gate_url = ""                         # opt-in ComfyUI gate (e.g. http://127.0.0.1:8081) for auto-wake
+        self._gate_ask_lock = threading.Lock()
+        self._gate_ask_done = None
+        self._gate_ask_at = -1e9
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
         self.vision_no_shrink = False                    # the engine said its cache never shrinks (no --vram-elastic)
         self.vision_no_shrink_said = False
@@ -6268,9 +6272,48 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
+    def _ask_comfy_gate(self) -> None:
+        """If the expert cache was shrunk via POST /v1/vram (reserve >= 65536 MiB), ask the ComfyUI gate
+        (POST /gate/prepare) to release ComfyUI and grow the cache back before taking the FIFO lock."""
+        url = self.comfy_gate_url
+        if not url or self.vram_reserve is None or self.vram_reserve < 65536:
+            return
+        v = (getattr(self.engine, "info", None) or {}).get("vram")
+        if not isinstance(v, dict):
+            return
+        cache, full = v.get("expert_cache_mib"), v.get("expert_cache_full_mib")
+        if not (isinstance(cache, int) and isinstance(full, int) and cache < full):
+            return
+        with self._gate_ask_lock:
+            done = self._gate_ask_done
+            mine = done is None
+            if mine:
+                if time.monotonic() - self._gate_ask_at < 15.0:
+                    return
+                done = self._gate_ask_done = threading.Event()
+        if not mine:
+            done.wait(32.0)
+            return
+        t0 = time.monotonic()
+        print(f"[strata] {time.strftime('%H:%M:%S')}  expert cache is shrunk; asking ComfyUI gate for the GPU back ...", flush=True)
+        try:
+            req = urllib.request.Request(url + "/gate/prepare", data=b"{}", method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30.0) as r:
+                out = json.loads(r.read())
+            print(f"[strata] {time.strftime('%H:%M:%S')}  gate answered: {out.get('status')} "
+                  f"(cache {out.get('cache_mib')} of {out.get('cache_full_mib')} MiB), {time.monotonic() - t0:.1f}s", flush=True)
+        except Exception as e:
+            print(f"[strata] {time.strftime('%H:%M:%S')}  ComfyUI gate did not answer ({type(e).__name__}: {e}); carrying on", flush=True)
+        finally:
+            with self._gate_ask_lock:
+                self._gate_ask_done, self._gate_ask_at = None, time.monotonic()
+            done.set()
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
+        self._ask_comfy_gate()
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
@@ -10199,6 +10242,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.min_free_vram_mib = a.min_free_vram_mib if a.min_free_vram_mib is not None else \
         int(cfg.get("min_free_vram_mib") or 0)
     svc.before_load = a.before_load or cfg.get("before_load") or None
+    svc.comfy_gate_url = str(cfg.get("comfy_gate_url") or "").strip().rstrip("/")
     try:
         svc.before_load_timeout_s = float(cfg.get("before_load_timeout_s") or svc.before_load_timeout_s)
     except (TypeError, ValueError):
