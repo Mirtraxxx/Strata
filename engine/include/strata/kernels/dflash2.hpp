@@ -1,4 +1,4 @@
-// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp) for Qwen3.8-Flash-Next.
+// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp).
 //
 // The drafter's matrices run through the engine's multi-column MMVQ (native_q8_0_mmvq); what is here is everything between
 // them: the grouped dynamic 2-tap convolution, the per-head RMS norm + rotary rotation, the windowed non-causal attention over a
@@ -6,20 +6,38 @@
 // the given stream, allocate nothing and are graph-capturable.  Layouts are row-major f32 unless noted.
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
+constexpr int kDf2Rank = 256;          ///< selector rank
+constexpr int kDf2GqaTile = 4;         ///< query heads sharing one attention tile
+constexpr int kDf2QTile = kDf2Rows * kDf2GqaTile;
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
-constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
+constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x kDf2Groups x kDf2QTile x 130 floats)
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
+
+constexpr bool kDf2Q4Lite = std::string_view(core::kGeometryName) == "q4_lite";
+constexpr bool kDf2GeometrySupported = kDf2Q4Lite || std::string_view(core::kGeometryName) == "flash_next";
+constexpr int kDf2Kv = kDf2Q4Lite ? 2 : 8;           ///< K/V heads
+constexpr int kDf2Gqa = kDf2Q4Lite ? 8 : 4;          ///< query heads per K/V head
+constexpr int kDf2Nh = kDf2Q4Lite ? 16 : 32;         ///< query heads
+constexpr int kDf2Hidden = kDf2Q4Lite ? 2048 : 2560;
+constexpr int kDf2Inter = kDf2Q4Lite ? 6144 : 7680;
+constexpr int kDf2AttnDim = kDf2Nh * kDf2Hd;
+constexpr int kDf2Groups = kDf2Kv * (kDf2Gqa / kDf2GqaTile);
+
+static_assert(kDf2Gqa % kDf2GqaTile == 0);
+static_assert(kDf2Nh == kDf2Kv * kDf2Gqa);
+static_assert(kDf2Groups == kDf2Kv * (kDf2Gqa / kDf2GqaTile));
 
 /// out[b][c] = sum_{o < 2, b - o >= 0} (base[o][c] + dyn[b * dyn_stride + o * groups + c / group]) * x[(b - o) * H + c]  (+ resid[b][c] when
 /// resid != null; out may equal resid).  x is [rows][H]; base is [2][H]; `dyn` points at this convolution's [2][groups] slice of row 0.
@@ -39,10 +57,11 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 /// out[slot(r)][c] = in[r][c], slot as above (the value half of the ring write).
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream);
 
-/// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
-/// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
+/// Attention of the block's 8 query rows (q: [8][kDf2Nh][128], already normed and rotated) over the context ring (kring, vring:
+/// head-major [kDf2Kv][ring_slots][128]) and the block's own keys (kblk, vblk: [8][kDf2Kv][128]).  Row i at position s + i sees context position j when
 /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// on the device.  Partials in `part` ([kDf2MaxChunks][kDf2Groups][kDf2QTile][130] floats) are combined and the 8 output rows
+/// (kDf2AttnDim wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 

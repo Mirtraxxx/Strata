@@ -499,7 +499,7 @@ SUPPORTED_FAMILIES = ("qwen", "gyro", "unsloth")
 #: The model_name setup.py (and metal/setup_mac.py) write: f"{family name}-{model.lower()}": qwen3.8-flash-next-iq3_s, qwen3.8-flash-next-gyro-gyro-s,
 #: qwen3.8-flash-next-unsloth-ud-q4_k_xl. (Coder is qwen3.8-flash-next-coder-iq1_m, NVFP4 qwen3.8-flash-next-nvfp4-nvfp4: neither matches.) Mirrored in
 #: app/host/server/native-settings.mjs; tests/drafting.test.mjs keeps the two the same.
-_SUPPORTED_NAME = re.compile(r"^qwen3\.8-flash-next(-gyro-[a-z0-9._-]+|-unsloth-[a-z0-9._-]+|-(q|iq|tq)\d[a-z0-9_.]*)?$", re.IGNORECASE)
+_SUPPORTED_NAME = re.compile(r"^(qwen3\.8-flash-next|qwen4-35b-a3b)(-gyro-[a-z0-9._-]+|-unsloth-[a-z0-9._-]+|-(ud-)?(q|iq|tq)\d[a-z0-9_.]*)?$", re.IGNORECASE)
 
 
 #: #5240: models DFlash2 runs on only when the person chooses it by name (Auto keeps the MTP): the Coder (ISTA-DASLab's coding version of the same weights,
