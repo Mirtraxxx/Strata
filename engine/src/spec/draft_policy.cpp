@@ -23,7 +23,7 @@ constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
 // on the same thing); worth 4 observations, so a few real windows override it
-constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
+constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.78, 0.92, 0.985, 0.998};
 constexpr double kPriorN = 4.0;
 constexpr int kProbes = 3;       // a lookup window size is tried this often before its guessed cost can veto it
 // A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in

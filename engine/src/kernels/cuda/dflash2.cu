@@ -1591,6 +1591,30 @@ __global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t*
     }
 }
 
+__global__ void topk_supp_merge_kernel(const float* supp, const int32_t* ids, const int32_t* count, int capacity,
+                                      int rows, float* val, int32_t* tok) {
+    const int row = (int) blockIdx.x;
+    if (row >= rows || threadIdx.x != 0) return;
+    float bv[16];
+    int bi[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) { bv[j] = val[row * 16 + j]; bi[j] = tok[row * 16 + j]; }
+    const int n = min(max(*count, 0), capacity);
+    for (int s = 0; s < n; ++s) {
+        const float v = supp[row * capacity + s];
+        const int id = ids[s];
+        for (int j = 0; j < 16; ++j) {
+            if (v > bv[j] || (v == bv[j] && id < bi[j])) {
+                for (int k = 15; k > j; --k) { bv[k] = bv[k - 1]; bi[k] = bi[k - 1]; }
+                bv[j] = v; bi[j] = id;
+                break;
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) { val[row * 16 + j] = bv[j]; tok[row * 16 + j] = bi[j]; }
+}
+
 // one value / eight values of a ggml Q4_0 row of 256 (8 blocks of 18 bytes: fp16 d, then 16 bytes with value i in the low nibble of byte i and value i + 16 in the high one)
 __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     const uint8_t* blk = row + (size_t) (i >> 5) * 18;
@@ -1993,6 +2017,13 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
     check("topk_part");
     topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
+}
+
+void df2_merge_topk_supp(const float* supp_logits, const int32_t* supp_ids, const int32_t* count, int capacity,
+                         int rows, float* val, int32_t* tok, void* stream) {
+    if (capacity < 0 || capacity > 512 || rows < 1 || rows > 8) throw std::invalid_argument("df2_merge_topk_supp: invalid shape");
+    topk_supp_merge_kernel<<<rows, 32, 0, (cudaStream_t) stream>>>(supp_logits, supp_ids, count, capacity, rows, val, tok);
+    check("topk_supp_merge");
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,

@@ -22,12 +22,14 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::core {
@@ -54,6 +56,7 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    static bool head_dynamic() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && std::string(e) == "dynamic"; }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -62,6 +65,10 @@ public:
     /// Tests: an embedding callback and a head given as raw rows of `head_type` (a native_mmvq type).
     using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
+    /// Dynamic head supplements: reset to prompt IDs, or append committed token IDs. Non-base IDs are unique and capped at 512.
+    void set_supplement(const int32_t* ids, int64_t n);
+    void add_supplement_tokens(const int32_t* ids, int n);
+    void add_supplement_token(int32_t id) { add_supplement_tokens(&id, 1); }
 
     /// Batch slots and layer splits.  A slot's drafter shares this one's immutable pack, embedding callback and draft head (same card) and owns only
     /// its ring, buffers, streams and graphs (about 100 MiB): `clone_alloc` after the parent's `load`, `clone_bind` after its `bind`, then `set_max_drafts` and `prepare` as for the parent.
@@ -205,6 +212,20 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+    const void* full_head_w_ = nullptr;
+    int64_t full_vocab_size_ = 0;
+    int64_t head_row_bytes_ = 0;
+    bool dynamic_head_ = false;
+    static constexpr int kMaxSupp = 512;
+    std::array<int32_t, kMaxSupp> supp_ids_host_{};
+    int32_t supp_count_host_ = 0;
+    std::vector<uint8_t> base_vocab_bitmap_;
+    std::deque<int32_t> supp_recent_;
+    std::unordered_set<int32_t> supp_seen_;
+    int32_t* d_supp_ids_ = nullptr;
+    int32_t* d_supp_count_ = nullptr;
+    uint8_t* d_supp_rows_ = nullptr;
+    float* d_supp_logits_ = nullptr;
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;

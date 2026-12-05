@@ -8545,6 +8545,24 @@ int main(int argc, char** argv) {
 #endif
     };
     auto df2_head_bytes = [&]() -> int64_t {
+        if (strata::core::Dflash2Drafter::head_dynamic()) {
+            const int64_t extra = 512 * (int64_t) native_head.row_bytes() +
+                                  7 * 512 * (int64_t) sizeof(float) + 512 * (int64_t) sizeof(int32_t) + sizeof(int32_t);
+            if (df2_expect_share) return extra;
+            int64_t n_rows = 32768;
+            int64_t bytes = extra;
+            if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::fclose(f);
+                if (size >= 4 && size % 4 == 0) {
+                    n_rows = (int64_t) (size / 4);
+                    bytes += n_rows * (int64_t) native_head.row_bytes() + (int64_t) size;
+                }
+            }
+            bytes += (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_rows * (int64_t) sizeof(float);
+            return bytes;
+        }
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
         if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
@@ -22757,8 +22775,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+            const int df2_skip_min = strata::spec::df2_lookup_skip_min(6);
 #endif
+            const bool df2_lookup_indep = strata::spec::df2_lookup_independent();
             bool df2_deferred = false;
             int dfr_n = 0;
             int64_t dfr_pos = 0;
@@ -22859,7 +22878,9 @@ int main(int argc, char** argv) {
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                        const bool df2_comparable = strata::spec::df2_lookup_comparable(
+                            req_df2, df2_lookup_indep, k, sbuf[0] == drafts[0]);
+                        if (k > 0 && (probabilistic || !draft_on || df2_comparable)) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
@@ -24288,6 +24309,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
+            if (strata::core::Dflash2Drafter::head_dynamic())
+                for (int64_t t = 0; t < n_prompt; ++t) df2.add_supplement_token((int32_t) o.tokens[(size_t) t]);
             prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
@@ -25082,8 +25105,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+        const int df2_skip_min = strata::spec::df2_lookup_skip_min(6);
 #endif
+        const bool df2_lookup_indep = strata::spec::df2_lookup_independent();
         bool df2_deferred = false;
         int dfr_n = 0;
         int64_t dfr_pos = 0;
@@ -25092,6 +25116,7 @@ int main(int argc, char** argv) {
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
+                if (strata::core::Dflash2Drafter::head_dynamic()) df2.add_supplement_tokens(outv.data(), a_ + 1);
                 if (o.suffix_draft > 0 && !first_window) {   // a long suffix match: no draft now (spec/window_rule.hpp skip_draft_for_lookup); the next round decides
                     const int ks = sfx.propose(o.spec - 1, sbuf.data());
                     if (strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) {
@@ -25189,7 +25214,9 @@ int main(int argc, char** argv) {
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                const bool df2_comparable = strata::spec::df2_lookup_comparable(
+                    spec_uses_df2, df2_lookup_indep, k, sbuf[0] == drafts[0]);
+                if (k > 0 && (probabilistic || !draft_on || df2_comparable)) {
                     const strata::spec::DraftPolicy::Pick pk = probabilistic
                         ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }

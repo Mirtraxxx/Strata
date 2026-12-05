@@ -19,6 +19,7 @@
 #include <exception>
 #include <atomic>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 
 namespace strata::core {
@@ -54,6 +55,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+    fr(d_supp_ids_); fr(d_supp_count_); fr(d_supp_rows_); fr(d_supp_logits_);
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
@@ -413,6 +415,25 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     return true;
 }
 
+void Dflash2Drafter::set_supplement(const int32_t* ids, int64_t n) {
+    supp_recent_.clear();
+    supp_seen_.clear();
+    add_supplement_tokens(ids, (int) std::min<int64_t>(n, std::numeric_limits<int>::max()));
+}
+
+void Dflash2Drafter::add_supplement_tokens(const int32_t* ids, int n) {
+    if (!dynamic_head_ || ids == nullptr || n <= 0) return;
+    for (int i = 0; i < n; ++i) {
+        const int32_t id = ids[i];
+        if (id < 0 || (size_t) id >= base_vocab_bitmap_.size() || base_vocab_bitmap_[(size_t) id] || !supp_seen_.insert(id).second) continue;
+        supp_recent_.push_back(id);
+        if ((int) supp_recent_.size() > kMaxSupp) {
+            supp_seen_.erase(supp_recent_.front());
+            supp_recent_.pop_front();
+        }
+    }
+}
+
 #ifndef STRATA_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
 bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device) {
     const OnDevice on_device(device_);
@@ -434,6 +455,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     // STRATA_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no 213 MiB pruned copy, no vocabulary file read)
     // (a head on another card, a layer split's last stage, is not read in place: the pruned copy is gathered there and copied over, as before)
     const bool head_native = Dflash2Drafter::head_native() && (head_device < 0 || head_device == device_);
+    dynamic_head_ = Dflash2Drafter::head_dynamic();
+    if (dynamic_head_ && head_device >= 0 && head_device != device_) {
+        err = "dflash2: STRATA_DF2_HEAD=dynamic needs the resident target head on the drafter's card";
+        return false;
+    }
     if (!vocab_file.empty() && !head_native) {
         if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
             std::fseek(vf, 0, SEEK_END);
@@ -446,9 +472,27 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             std::fclose(vf);
         }
     }
+    if (dynamic_head_) std::sort(vocab.begin(), vocab.end());   // df2_topk's local-index tie break is now global-ID order
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
+    full_head_w_ = hw;
+    full_vocab_size_ = head_rows;
+    head_row_bytes_ = row_bytes;
+    if (dynamic_head_) {
+        if (vocab.empty() || (int64_t) vocab.size() >= head_rows || row_bytes <= 0 || !kernels::native_mmvq_supported(head->type())) {
+            err = "dflash2: dynamic head needs a non-empty subset base vocab and a supported resident target head";
+            return false;
+        }
+        base_vocab_bitmap_.assign((size_t) head_rows, 0);
+        for (int32_t id : vocab) {
+            if (id < 0 || id >= head_rows || base_vocab_bitmap_[(size_t) id]) {
+                err = "dflash2: dynamic draft vocabulary contains an invalid or duplicate token ID";
+                return false;
+            }
+            base_vocab_bitmap_[(size_t) id] = 1;
+        }
+    }
     if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
@@ -514,6 +558,21 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+    if (dynamic_head_) {
+        const size_t supp_bytes = (size_t) kMaxSupp * (size_t) head_row_bytes_;
+        if (cudaMalloc((void**) &d_supp_ids_, (size_t) kMaxSupp * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &d_supp_count_, sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &d_supp_rows_, supp_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &d_supp_logits_, (size_t) kDrafts * kMaxSupp * sizeof(float)) != cudaSuccess) {
+            err = "dflash2: dynamic supplement buffers do not fit";
+            return false;
+        }
+        vram_ += (uint64_t) supp_bytes + (uint64_t) kMaxSupp * sizeof(int32_t) + sizeof(int32_t) +
+                 (uint64_t) kDrafts * kMaxSupp * sizeof(float);
+        cudaMemset(d_supp_ids_, 0, (size_t) kMaxSupp * sizeof(int32_t));
+        cudaMemset(d_supp_count_, 0, sizeof(int32_t));
+        std::fprintf(stderr, "strata dflash2: dynamic draft head: %lld base IDs + up to %d supplemental IDs\n", (long long) n_dvocab_, kMaxSupp);
+    }
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
@@ -653,6 +712,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         stamp("native_mmvq");
         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
+        if (dynamic_head_) {
+            gather_rows((const uint8_t*) full_head_w_, head_row_bytes_, d_supp_ids_, kMaxSupp, d_supp_rows_, cs);
+            native_mmvq(head_type_, d_supp_rows_, xq_, d_supp_logits_, N_, kMaxSupp, ndraft_, cs);
+            df2_merge_topk_supp(d_supp_logits_, d_supp_ids_, d_supp_count_, kMaxSupp, ndraft_, topval_, toptok_, cs);
+            stamp("dynamic_supplement");
+        }
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
@@ -718,10 +783,26 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     if (!parent.bound_ || !blob_shared_) { err = "dflash2: the parent drafter is not bound"; return false; }
     const OnDevice on_device(device_);
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
+    full_head_w_ = parent.full_head_w_; full_vocab_size_ = parent.full_vocab_size_; head_row_bytes_ = parent.head_row_bytes_;
+    dynamic_head_ = parent.dynamic_head_; base_vocab_bitmap_ = parent.base_vocab_bitmap_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
     if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (dynamic_head_) {
+        const size_t supp_bytes = (size_t) kMaxSupp * (size_t) head_row_bytes_;
+        if (cudaMalloc((void**) &d_supp_ids_, (size_t) kMaxSupp * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &d_supp_count_, sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &d_supp_rows_, supp_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &d_supp_logits_, (size_t) kDrafts * kMaxSupp * sizeof(float)) != cudaSuccess) {
+            err = "dflash2: the slot dynamic supplement buffers do not fit";
+            return false;
+        }
+        vram_ += (uint64_t) supp_bytes + (uint64_t) kMaxSupp * sizeof(int32_t) + sizeof(int32_t) +
+                 (uint64_t) kDrafts * kMaxSupp * sizeof(float);
+        cudaMemset(d_supp_ids_, 0, (size_t) kMaxSupp * sizeof(int32_t));
+        cudaMemset(d_supp_count_, 0, sizeof(int32_t));
+    }
     bound_ = true;
     return true;
 }
@@ -884,6 +965,8 @@ void Dflash2Drafter::init_ring_log() {
 
 void Dflash2Drafter::reset() {
     have_ctx_ = 0;
+    supp_recent_.clear();
+    supp_seen_.clear();
     cur_ = Lineage{};
     stash_.clear();
     invalidate_ring();
@@ -1000,6 +1083,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
 }
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+    if (dynamic_head_) set_supplement(ids, n);
     resume = std::max<int64_t>(0, std::min(resume, n));
     if (cold) *cold = false;
     ++ring_stats.requests;
@@ -1083,6 +1167,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 }
 
 void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
+    if (dynamic_head_ && n > 0) add_supplement_tokens(toks, (int) std::min<int64_t>(n, std::numeric_limits<int>::max()));
     if (pos0 < 0) return;
     if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0); }
     if ((int64_t) cur_.hist.size() < pos0) return;   // a gap: the history stops being a prefix, so it stays where it is (the next begin_request starts over)
@@ -1224,6 +1309,18 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (!context_wait(err)) return false;
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
+    if (dynamic_head_) {
+        add_supplement_token(anchor);
+        supp_ids_host_.fill(0);
+        int i = 0;
+        for (int32_t id : supp_recent_) supp_ids_host_[(size_t) i++] = id;
+        supp_count_host_ = i;
+        if (cudaMemcpyAsync(d_supp_ids_, supp_ids_host_.data(), sizeof(supp_ids_host_), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(d_supp_count_, &supp_count_host_, sizeof(supp_count_host_), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "dflash2: uploading the dynamic supplement";
+            return false;
+        }
+    }
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
     if (!prof_ && !exec_[n_new]) {

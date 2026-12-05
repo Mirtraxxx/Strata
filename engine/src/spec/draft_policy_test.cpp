@@ -7,9 +7,11 @@
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
 //   5. the policy never proposes a window beyond its cap.
 #include "strata/spec/draft_policy.hpp"
+#include "strata/spec/window_rule.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +31,73 @@ double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured
 
 int main() {
     std::printf("draft_policy_test\n");
+    {
+        DraftPolicy p(8);
+        check(p.lookup_rate(4) < p.lookup_rate(8) && p.lookup_rate(8) < p.lookup_rate(16) &&
+              p.lookup_rate(16) < p.lookup_rate(24), "lookup prior grows with match length");
+        const DraftPolicy::Pick long_match = p.choose(2, 7, 24);
+        check(long_match.lookup && long_match.t >= 7 && long_match.t <= 8,
+              "long lookup match scales to a T7-T8 window");
+        const DraftPolicy::Pick weak_match = p.choose(8, 1, 3);
+        check(!weak_match.lookup, "short weak lookup does not replace the DFlash2 window");
+    }
+    {
+        DraftPolicy p(6);
+        const double before = p.lookup_rate(4);
+        for (int i = 0; i < 20; ++i) p.observe(true, 4, 0, 4, cost(4));
+        const double after_rejections = p.lookup_rate(4);
+        for (int i = 0; i < 40; ++i) p.observe(true, 4, 3, 4, cost(4));
+        check(after_rejections < before && p.lookup_rate(4) > after_rejections,
+              "online lookup acceptance falls on rejects and recovers on accepted rounds");
+        check(!p.choose(4, 0, 0).lookup, "no lookup proposal falls back to the DFlash2 window");
+    }
+    {
+        DraftPolicy p(3);
+        const double lookup_tokens = 1.0 + p.lookup_rate(40);
+        const double mtp_cost = 2.4 / lookup_tokens;
+        const double costs[] = {1.0, 1.0, mtp_cost};
+        p.set_fixed_costs(costs, 3);
+        const DraftPolicy::Pick tie = p.choose(3, 1, 40);
+        check(!tie.lookup && tie.t == 3, "an expected-tokens-per-ms tie keeps the DFlash2 window");
+    }
+    {
+        using namespace strata::spec;
+        check(df2_lookup_comparable(true, true, 4, false), "independent DFlash2 comparison allows a different first token");
+        check(df2_lookup_comparable(true, false, 4, true), "DFlash2 first-token match remains comparable when disabled");
+        check(!df2_lookup_comparable(true, false, 4, false), "disabled independent comparison keeps the legacy first-token gate");
+        check(df2_lookup_comparable(false, false, 4, true) && !df2_lookup_comparable(true, true, 0, false),
+              "non-DFlash2 matching and no-lookup fallback retain their gates");
+#if defined(_WIN32)
+        _putenv_s("STRATA_DF2_LOOKUP_SKIP", "");
+        _putenv_s("STRATA_DF2_LOOKUP_INDEP", "");
+#else
+        unsetenv("STRATA_DF2_LOOKUP_SKIP");
+        unsetenv("STRATA_DF2_LOOKUP_INDEP");
+#endif
+        check(df2_lookup_skip_min(6) == 6 && skip_draft_for_lookup(true, df2_lookup_skip_min(6), 1, 6),
+              "default lookup threshold defers a qualifying DFlash2 draft");
+        check(!skip_draft_for_lookup(true, df2_lookup_skip_min(6), 1, 5) &&
+              !skip_draft_for_lookup(true, df2_lookup_skip_min(6), 0, 12), "skip threshold requires both a long match and a proposal");
+#if defined(_WIN32)
+        _putenv_s("STRATA_DF2_LOOKUP_SKIP", "0");
+        _putenv_s("STRATA_DF2_LOOKUP_INDEP", "0");
+#else
+        setenv("STRATA_DF2_LOOKUP_SKIP", "0", 1);
+        setenv("STRATA_DF2_LOOKUP_INDEP", "0", 1);
+#endif
+        check(df2_lookup_skip_min(6) == 0 && !skip_draft_for_lookup(true, df2_lookup_skip_min(6), 8, 40),
+              "STRATA_DF2_LOOKUP_SKIP=0 disables lookup deferral");
+        check(!df2_lookup_independent() && !df2_lookup_comparable(true, df2_lookup_independent(), 4, false),
+              "STRATA_DF2_LOOKUP_INDEP=0 restores the first-token gate");
+#if defined(_WIN32)
+        _putenv_s("STRATA_DF2_LOOKUP_SKIP", "");
+        _putenv_s("STRATA_DF2_LOOKUP_INDEP", "");
+#else
+        unsetenv("STRATA_DF2_LOOKUP_SKIP");
+        unsetenv("STRATA_DF2_LOOKUP_INDEP");
+#endif
+        check(df2_lookup_independent(), "independent DFlash2 comparison is enabled by default");
+    }
     {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
@@ -234,7 +303,8 @@ int main() {
         check(f.cost_ms(4) == table[3], "fixed: defer_cost / apply_costs leave the table alone");
         DraftPolicy g(6), h(6);                                     // only size 4 seen: the adaptive policy probes size 6, the fixed one does not
         for (int i = 0; i < 50; ++i) { g.observe(false, 4, 3, 0, cost(4)); h.observe(false, 4, 3, 0, cost(4)); }
-        g.set_fixed_costs(nullptr, 0);                              // fixed where it stands (no table): what was measured stays
+        const double fixed_no_probe[6] = {19.0, 100.0, 100.0, cost(4), 100.0, 1000.0};
+        g.set_fixed_costs(fixed_no_probe, 6);                       // fixed costs price the wider windows out; no guessed-size probe can override them
         check(h.choose(4, 5, 40).lookup && h.choose(4, 5, 40).t == 6, "no table: the unmeasured size is probed (as before)");
         check(!g.choose(4, 5, 40).lookup, "fixed: no first-use probe; the table decides");
         DraftPolicy m(6);                                           // a table set after measuring replaces the EMA

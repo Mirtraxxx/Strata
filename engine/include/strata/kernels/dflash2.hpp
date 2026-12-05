@@ -114,6 +114,11 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
 
+/// Merge fixed-capacity supplemental logits [rows][capacity] with an existing top-16 [rows][16].
+/// `count` is read on device, so this operation is graph-capturable across count changes.
+void df2_merge_topk_supp(const float* supp_logits, const int32_t* supp_ids, const int32_t* count, int capacity,
+                         int rows, float* val, int32_t* tok, void* stream);
+
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
