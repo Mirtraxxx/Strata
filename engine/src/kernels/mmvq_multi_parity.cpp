@@ -58,6 +58,7 @@ struct Case {
 const Case CASES[] = {
     {"Q4_0", 2, 2048, 512, 32, 18, {0, -1}},          // Q40Block: half d
     {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},          // Q80Block: half d
+    {"Q8_0 W2", 8, 2048, 2048, 32, 34, {0, -1}},      // W2's 2048x2048 specialized multi-row path
     {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
