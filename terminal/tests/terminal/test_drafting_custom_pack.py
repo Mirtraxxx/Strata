@@ -58,6 +58,14 @@ class Base(unittest.TestCase):
 
 
 class TheConfigsOwnPack(Base):
+    def test_q4_lite_accepts_deferred_block_count(self):
+        native = self.root / "native.gguf"
+        cfg = {"cwd": str(self.root),
+               "args": ["--draft", "dflash2", "--draft-model", str(self.pack()), "--native", str(native)]}
+        facts = {"arch": drafting.TARGET_ARCH, "hidden": 2048, "layers": None}
+        with mock.patch.object(drafting, "gguf_facts", return_value=facts):
+            self.assertEqual(drafting.q4_lite_draft_mode(cfg), "dflash2")
+
     def test_the_family_gate_is_lifted_only_by_a_named_pack(self):
         self.assertFalse(drafting.supported_model(Q4))
         self.assertFalse(drafting.supported_model(None, "qwen4"))

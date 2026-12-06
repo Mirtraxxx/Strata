@@ -154,6 +154,7 @@
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/pack_bpe_codec.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/program/batch_groups.hpp"
@@ -16994,6 +16995,15 @@ int main(int argc, char** argv) {
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 (Q4-C1): unset = the plain suffix drafter
+        strata::spec::PackBpeCodec shadow_bpe;
+        if ((o.suffix_draft > 0 || o.lookup_chain > 0) && !o.pack.empty()) {
+            const char* shadow_env = std::getenv("STRATA_SUFFIX_SHADOW");
+            if (shadow_env == nullptr || shadow_env[0] != '0') {
+                std::string shadow_err;
+                if (shadow_bpe.load(o.pack, shadow_err)) (void) shadow_bpe.preload_merges();
+            }
+        }
+        if (shadow_bpe.ready()) sfx.set_shadow_codec(shadow_bpe.shadow_codec());
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
@@ -22411,6 +22421,7 @@ int main(int argc, char** argv) {
             if (sfx_on) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
+                sfx.set_prompt_len(ids.size());
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
@@ -23802,7 +23813,7 @@ int main(int argc, char** argv) {
                                                        outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1;
-                if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+                if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a); }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
@@ -25694,6 +25705,15 @@ int main(int argc, char** argv) {
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 (Q4-C1: consensus lookup, numeric progression); unset = the plain suffix drafter
+        strata::spec::PackBpeCodec shadow_bpe;
+        if ((o.suffix_draft > 0 || o.lookup_chain > 0) && !o.pack.empty()) {
+            const char* shadow_env = std::getenv("STRATA_SUFFIX_SHADOW");
+            if (shadow_env == nullptr || shadow_env[0] != '0') {
+                std::string shadow_err;
+                if (shadow_bpe.load(o.pack, shadow_err)) (void) shadow_bpe.preload_merges();
+            }
+        }
+        if (shadow_bpe.ready()) sfx.set_shadow_codec(shadow_bpe.shadow_codec());
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
         strata::spec::DraftPolicy::ChainState chain_st;
@@ -25729,6 +25749,7 @@ int main(int argc, char** argv) {
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
         if (sfx_on) {
             for (int64_t t : o.tokens) sfx.append((int32_t) t);
+            sfx.set_prompt_len(o.tokens.size());
             for (int64_t t : produced) sfx.append((int32_t) t);
         }
         if (o.lookup_chain > 0) {
@@ -26034,7 +26055,7 @@ int main(int argc, char** argv) {
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
-            if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+            if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
