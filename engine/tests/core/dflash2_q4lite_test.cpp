@@ -77,7 +77,7 @@ void attention(Shape s, int anchor, int window, int slots, bool tc, bool causal)
     Device<int8_t> xq(q.size());
     check(cudaMemset(xd.p, 0xff, q.size() / 32 * sizeof(float)));
     check(cudaMemset(xq.p, 0x80, q.size()));
-    if (s.heads == flash.heads)
+    if (s.heads == kDf2Nh && s.kv == kDf2Kv)
         df2_attention(dq.p, dkr.p, dvr.p, dkb.p, dvb.p, dp.p, slots, window, part.p, xq.p, xd.p, nullptr, dt.p, de.p, causal);
     else
         df2_attention(dq.p, dkr.p, dvr.p, dkb.p, dvb.p, dp.p, slots, window, s.heads, s.kv, part.p, xq.p, xd.p, nullptr, dt.p, de.p, causal);
