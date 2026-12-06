@@ -412,6 +412,9 @@ int main(int argc, char** argv) {
     for (int gu : {29, 16, 17, 22, 42, 18, 23})
         for (int dt : {42, 20, 6, 8}) check(gu, dt, 2560, 640, s, rng);
     check(21, 23, 2560, 768, s, rng);
+    // q4_lite's complete IQ gate/down matrix: 64-dot gate sub16 and staged IQ2_S / IQ3_XXS / IQ3_S downs.
+    for (int gu : {16, 17, 22, 18, 21})
+        for (int dt : {22, 18, 21}) check(gu, dt, 2048, 512, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

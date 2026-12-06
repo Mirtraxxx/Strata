@@ -1123,7 +1123,7 @@ int main(int argc, char** argv) {
             }
         }
         if (!mmq::built()) std::printf("no MMQ in this build: the fused path against the references alone\n");
-        const std::vector<Pair> pairs = {
+        std::vector<Pair> pairs = {
             {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},       {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
@@ -1151,6 +1151,16 @@ int main(int argc, char** argv) {
             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"},
             // Qwen4's UD-IQ4_XS-v31 layer with a Q4_K down (opt-in STRATA_PF_FUSED_KQ + STRATA_PF_FUSED_KQD).
             {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"}};
+        if constexpr (N == 2048 && FF == 512) {
+            // q4_lite's complete IQ gate/down cross-product, including the native IQ-down formats.
+            static const Pair q4_lite_iq_pairs[] = {
+                {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, "IQ2_XXS / IQ2_S"}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS, "IQ2_XXS / IQ3_XXS"}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, "IQ2_XXS / IQ3_S"},
+                {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, "IQ2_XS / IQ2_S"}, {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, "IQ2_XS / IQ3_XXS"}, {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, "IQ2_XS / IQ3_S"},
+                {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, "IQ2_S / IQ2_S"}, {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, "IQ2_S / IQ3_XXS"}, {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, "IQ2_S / IQ3_S"},
+                {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, "IQ3_XXS / IQ2_S"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS / IQ3_XXS"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"},
+                {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "IQ3_S / IQ2_S"}, {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, "IQ3_S / IQ3_XXS"}, {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ3_S / IQ3_S"}};
+            pairs.insert(pairs.end(), std::begin(q4_lite_iq_pairs), std::end(q4_lite_iq_pairs));
+        }
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;

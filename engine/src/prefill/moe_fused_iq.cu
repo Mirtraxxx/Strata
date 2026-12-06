@@ -943,7 +943,7 @@ template <> __device__ __forceinline__ void kq_lean_expand<T_Q6_K>(const uint32_
 
 template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WideBatch>;
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
-__global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
+__global__ void __launch_bounds__(NT, NT == THREADS || (WT == T_IQ2_S && !GU) ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
@@ -1025,7 +1025,8 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         // gate/up in Q2_0 (64-value blocks): a block per stage, as the down rows read theirs; in Q8_0 (32-value blocks, CUDA
         // STRATA_PF_FUSED_Q8GU=1): two blocks a stage, as the Q8_0 down rows read theirs
-        constexpr bool GU256 = (GU || ((WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
+        constexpr bool D256 = (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S) && D_ROWS_K % 256 == 0;
+        constexpr bool GU256 = (GU || D256) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (256-value IQ and K-quant DOWNs walk whole super-blocks too: Qwen4's IQ blocks and Qwen3.6's K-quant blocks)
         constexpr bool B128 = is_tq(WT);   // (CUDA, STRATA_PF_FUSED_TQ=1) 128-value blocks, gate/up and down: a block per two stages, sub-blocks 0-3
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
             if (B128) return wrow + (s >> 1) * BS;
@@ -1155,30 +1156,54 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         };
         auto put = [&](const uint32_t (&raw)[RAW], int buf) {
             if (!dec) return;
-            uint32_t q[8];
-            float s0, s1;
-            if constexpr (KLEAN) {   // load_unit's words back from the lean ones (a shuffle with the row's other thread)
-                uint32_t f[raw_words(WT)];
-                kq_lean_expand<WT>(raw, uj, f);
-                convert<WT>(f, sgrid, kv, q, s0, s1);
-            } else
-            convert<WT>(raw, sgrid, kv, q, s0, s1);
-            if constexpr (F16) {   // two 16-value groups of 8 half2 words (the permuted order above)
-                uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLDX + 64 * uj);
+            if constexpr (WT == T_IQ2_S && !GU && !F16) {
+                // Decode each 8-value pair straight into shared memory instead of keeping all eight packed words live.
+                // IQ2_S's down path is register-bound at this point (its rows span 256-value blocks).
+                const uint32_t qh = (raw[2] >> 16) & 255;
+                uint32_t* d = (uint32_t*) (wt + buf * WT_BYTES + ur * WLD + 32 * uj);
 #pragma unroll
-                for (int k = 0; k < 2; ++k) {
-                    const __half2 sc = __float2half2_rn(k ? s1 : s0);
-                    uint32_t lo[4], hi[4];
-#pragma unroll
-                    for (int w = 0; w < 4; ++w) i8x4_h2(q[4 * k + w], sc, lo[w], hi[w]);
-                    d[2 * k] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
-                    d[2 * k + 1] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+                for (int l = 0; l < 4; ++l) {
+                    const uint2 e = ((const uint2*) sgrid)[((raw[0] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
+                    uint32_t a, b;
+#if defined(__HIPCC__)
+                    signed8t(e.x, e.y, sign_entry((raw[1] >> (8 * l)) & 255, false), a, b);
+#else
+                    signed8(e.x, e.y, ((raw[1] >> (8 * l)) & 255) * 0x01010101u, a, b);
+#endif
+                    d[2 * l] = a;
+                    d[2 * l + 1] = b;
                 }
+                const float dw = half_at(raw[2]);
+                const uint32_t sc = raw[2] >> 24;
+                const float s0 = dw * (float) (2 * (sc & 15) + 1) * 0.125f;
+                const float s1 = dw * (float) (2 * (sc >> 4) + 1) * 0.125f;
+                *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
             } else {
-            uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLD + 32 * uj);
-            d[0] = make_uint4(q[0], q[1], q[2], q[3]);
-            d[1] = make_uint4(q[4], q[5], q[6], q[7]);
-            *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+                uint32_t q[8];
+                float s0, s1;
+                if constexpr (KLEAN) {   // load_unit's words back from the lean ones (a shuffle with the row's other thread)
+                    uint32_t f[raw_words(WT)];
+                    kq_lean_expand<WT>(raw, uj, f);
+                    convert<WT>(f, sgrid, kv, q, s0, s1);
+                } else
+                convert<WT>(raw, sgrid, kv, q, s0, s1);
+                if constexpr (F16) {   // two 16-value groups of 8 half2 words (the permuted order above)
+                    uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLDX + 64 * uj);
+#pragma unroll
+                    for (int k = 0; k < 2; ++k) {
+                        const __half2 sc = __float2half2_rn(k ? s1 : s0);
+                        uint32_t lo[4], hi[4];
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) i8x4_h2(q[4 * k + w], sc, lo[w], hi[w]);
+                        d[2 * k] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+                        d[2 * k + 1] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+                    }
+                } else {
+                    uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLD + 32 * uj);
+                    d[0] = make_uint4(q[0], q[1], q[2], q[3]);
+                    d[1] = make_uint4(q[4], q[5], q[6], q[7]);
+                    *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+                }
             }
         };
 #pragma unroll
@@ -2734,6 +2759,8 @@ struct DevInfo {
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
     int occ_nvfp4_gu = 1, occ_nvfp4_d = 1;   // their blocks per multiprocessor (their own)
+    bool iq2s_d = false, iq3xxs_d = false, iq3s_d = false; // IQ down projections (each has independent setup/occupancy)
+    int occ_iq2s_d = 1, occ_iq3xxs_d = 1, occ_iq3s_d = 1;
 #endif
 };
 std::mutex g_mu;
@@ -3074,6 +3101,11 @@ const DevInfo& dev_info() {
         d.occ_nvfp4_gu = og;
         d.occ_nvfp4_d = od;
     }
+    // IQ2_S down uses 256 threads: its 512-thread form spills on sm_86, while this form is spill-free.
+    if (int od = 1 << 20; d.ok && setup_nt<T_IQ2_S, false>(od)) { d.iq2s_d = true; d.occ_iq2s_d = od; }
+    // IQ3_XXS / IQ3_S downs have independent occupancy: a failed format setup must not disable another format.
+    if (int od = 1 << 20; d.ok && setup_one<T_IQ3_XXS, false>(od)) { d.iq3xxs_d = true; d.occ_iq3xxs_d = od; }
+    if (int od = 1 << 20; d.ok && setup_one<T_IQ3_S, false>(od)) { d.iq3s_d = true; d.occ_iq3s_d = od; }
     if (d.ok && nt256_requested()) {
         int o2 = 1 << 20;
         const bool ok2 = setup_nt<T_IQ2_XXS, true>(o2) && setup_nt<T_IQ2_XS, true>(o2) && setup_nt<T_IQ2_S, true>(o2) &&
@@ -3283,6 +3315,9 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return d.tq;   // STRATA_PF_FUSED_TQ=1 (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.nvfp4;               // (behind an NVFP4 gate/up only: native_supported)
+    if (t == T_IQ2_S) return d.iq2s_d;
+    if (t == T_IQ3_XXS) return d.iq3xxs_d;
+    if (t == T_IQ3_S) return d.iq3s_d;
     if (t == T_Q8_0) return d.kq8 || d.q8d || d.q8gu || d.q6k;   // STRATA_PF_FUSED_KQ=1, A2 (behind a K-quant gate/up), STRATA_PF_FUSED_Q8D=1 (behind an i-quant one), _Q8GU=1 (behind a Q8_0 one) or _Q6K=1 (behind a Q6_K one): native_supported
 #endif
     (void) d;
@@ -3340,6 +3375,15 @@ void launch(bool ws, unsigned grid, const WideBatch& b, const NativeGeom& g, con
 #else   // (never reached: setup_nt / setup_ws report the wide kernels unavailable)
     (void) ws; (void) grid; (void) b; (void) g; (void) tb; (void) a; (void) src; (void) o; (void) dm; (void) s;
 #endif
+}
+template <int T, bool GU>
+void launch_wide(bool ws, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
+                 const int32_t* src, void* out, float* dm, cudaStream_t s) {
+    WideBatch wb;
+    wb.e0 = b.e0;
+    wb.e1 = b.e1;
+    std::copy(b.blob, b.blob + (b.e1 - b.e0), wb.blob);
+    launch<T, GU>(ws, grid, wb, g, tb, act, src, out, dm, s);
 }
 
 // The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
@@ -3608,7 +3652,9 @@ bool native_supported(int gu_type, int d_type) {
         // 0.930 [0.881, 0.988] at 2,048 and 0.973 [0.898, 1.057] at 8,192 ids); STRATA_PF_FUSED_SM40=0 takes them back to MMQ (a diagnostic like STRATA_PF_FUSED_SM86=0).  The rule itself is
         // fused_tile::default_takes_env (unit-tested over every card flag, SM count, switch state and launch kind).  This whole branch is CUDA-only (the #if !defined(__HIPCC__) above): a HIP build never reads it.
         static const int sm40_env = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM40"); return v == nullptr ? -1 : (v[0] == '0' ? 0 : 1); }();
-        return d.ok && strata::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_on(gu_type, true), d_type == T_IQ4_NL || d_type == T_Q2_0, gu_type) && !d.t75 &&
+        const bool iq_down_default = (d.s86 || d.s120) && d.sms >= 80 && (d_type == T_IQ2_S || d_type == T_IQ3_XXS || d_type == T_IQ3_S);
+        return d.ok && strata::prefill::fused_tile::default_takes_env(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_on(gu_type, true),
+                                                                       d_type == T_IQ4_NL || d_type == T_Q2_0 || iq_down_default, gu_type) && !d.t75 &&
                d_covered_on(d_type, d);
     }
     if (gu_type == T_Q2_0 && d_type != T_Q2_0) return false;   // the opt-in (STRATA_PF_FUSED=1 as well) takes the Q2_0 / Q2_0 pair only
@@ -4055,6 +4101,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
         const unsigned g8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
         launch<T_Q8_0, false>(ww, g8, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (g.d_type == T_IQ2_S) {
+        const unsigned gi = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms * d.occ_iq2s_d);
+        launch_wide<T_IQ2_S, false>(false, gi, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (g.d_type == T_IQ3_XXS) {
+        const unsigned gi = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_iq3xxs_d);
+        launch<T_IQ3_XXS, false>(ww, gi, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (g.d_type == T_IQ3_S) {
+        const unsigned gi = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_iq3s_d);
+        launch<T_IQ3_S, false>(ww, gi, b, g, tb, ha, src, nullptr, dm, s);
     } else if (kKqDownGeo && g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
         const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
         launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s);
