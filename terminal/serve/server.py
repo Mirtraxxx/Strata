@@ -3875,7 +3875,8 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
     if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
         return None
-    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
+    if (drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg
+            or drafting.q4_lite_draft_mode(cfg) == "dflash2"):
         return None
     try:
         first = engine_args(cfg, exe, announce=False)
@@ -3893,7 +3894,8 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
     if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
         return None
-    if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
+    if (drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg
+            or drafting.q4_lite_draft_mode(cfg) == "dflash2"):
         return None
     try:
         first = engine_args(cfg, exe, announce=False)
@@ -6439,6 +6441,7 @@ class Service:
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
+        recovery_skip_said = False
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
@@ -6665,6 +6668,11 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
+                                            if not recovery_skip_said:
+                                                recovery_skip_said = True
+                                                print(f"[strata] repeated reasoning detected at {n} tokens "
+                                                      f"(coverage={repeat_coverage:.3f}); nothing to lower because the "
+                                                      "system prompt has no effort sentence (reasoning_loop_recovery)", flush=True)
                                 if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens

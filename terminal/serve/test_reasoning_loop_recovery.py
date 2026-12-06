@@ -1,6 +1,8 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
@@ -219,6 +221,61 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    def test_qwen4_effort_recovery_is_once_and_preserves_task_and_tools(self):
+        tool_definitions = '\n\n# Tools\n\nAvailable tools: {"lookup":{"type":"function","parameters":{"q":"string"}}}'
+        user_text = 'Solve this unchanged Qwen4 task.'
+        for effort in ('high', 'xhigh'):
+            with self.subTest(effort=effort):
+                ids = self.tok.encode(
+                    '<|im_start|>system\nReasoning effort is set to ' + effort + '.' + tool_definitions +
+                    '<|im_end|>\n<|im_start|>user\n' + user_text +
+                    '<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
+                engine = RecordingEngine(self.tok, [self.loop, 'Verified.\n</think>\nAnswer.'])
+                service = Service(engine, self.tok, None)
+                service.answer_room = False
+                service.reasoning_loop_recovery = True
+
+                events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+
+                self.assertEqual(len(engine.calls), 2)
+                self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+                recovered = self.tok.decode(engine.calls[1][0])
+                self.assertIn('Reasoning effort is set to low.', recovered)
+                self.assertNotIn('Reasoning effort is set to ' + effort + '.', recovered)
+                self.assertIn(tool_definitions, recovered)
+                self.assertIn(user_text, recovered)
+
+    def test_qwen4_only_lowers_the_effort_text_that_opens_system_message(self):
+        for suffix in (' Please think carefully.', ' Be brief.'):
+            with self.subTest(suffix=suffix):
+                ids = self.tok.encode(
+                    '<|im_start|>system\nReasoning effort is set to high' + suffix +
+                    '<|im_end|>\n<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
+                self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
+
+        ids = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to low.\n\n'
+            'Quote this header: Reasoning effort is set to high.<|im_end|>\n', parse_special=True)
+        self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
+
+    def test_qwen4_loop_without_effort_sentence_logs_nothing_to_lower_once(self):
+        ids = self.tok.encode(
+            '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n'
+            '<|im_start|>user\nTask without effort metadata.<|im_end|>\n'
+            '<|im_start|>assistant\n<think>\n', parse_special=True)
+        engine = RecordingEngine(self.tok, [self.loop])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = True
+        output = StringIO()
+
+        with redirect_stdout(output):
+            events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertEqual(output.getvalue().count('nothing to lower'), 1)
 
 
 if __name__ == '__main__':

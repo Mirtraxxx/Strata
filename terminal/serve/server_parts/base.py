@@ -189,8 +189,14 @@ def reasoning_repeat_coverage(text):
     return len(covered) / (len(words) - start)
 
 
+QWEN4_EFFORT_SWAPS = (
+    ("Reasoning effort is set to xhigh", "Reasoning effort is set to low"),
+    ("Reasoning effort is set to high", "Reasoning effort is set to low"),
+)
+
+
 def focused_recovery_prompt(tok, ids, generated):
-    """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
+    """The prompt's ids with a recognized high-effort sentence of the first system message replaced by the low one, then
     every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
     `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
     tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
@@ -204,6 +210,17 @@ def focused_recovery_prompt(tok, ids, generated):
     for i in range(len(head) - len(old) + 1):
         if head[i:i + len(old)] == old:
             return ids[:i] + new + ids[i + len(old):] + list(generated)
+    # Qwen4's own short effort text opens its system message. Match only the complete effort sentence; a longer
+    # instruction or a quoted sentence in client-supplied system text is not an effort directive to rewrite.
+    for high, low in QWEN4_EFFORT_SWAPS:
+        old, new = tok.encode(high, parse_special=False), tok.encode(low, parse_special=False)
+        for i in range(len(head) - len(old) + 1):
+            if head[i:i + len(old)] != old or tok.decode(head[:i]) != "<|im_start|>system\n":
+                continue
+            j = i + len(old)
+            rest = tok.decode(head[j:j + 4])
+            if (j + 1 == len(head) and rest == ".") or rest.startswith(".\n\n"):
+                return ids[:i] + new + ids[j:] + list(generated)
     return None
 
 
