@@ -16,8 +16,9 @@
 
 | Area | What This Fork Adds |
 | --- | --- |
-| **Qwen4 DFlash2 Drafting** | Adds `q4_lite` (16:2 GQA, hidden 2048) support to the DFlash2 8-token parallel block drafter, plus a dynamic per-request supplement head (`STRATA_DF2_HEAD=dynamic`, capped at 512 non-base tokens, graph-capturable, with `dflash2_dyn_head_test`) and `terminal/tools/make_qwen4_draft_vocab.py` to build compact draft vocabularies. |
+| **Qwen4 DFlash2 Drafting** | Adds `q4_lite` (16:2 GQA, hidden 2048) support to the DFlash2 8-token parallel block drafter, ports PR #7927's **causal block attention** (default on `q4_lite`) and **unified `--draft-tap block-input` taps** across prefill and decode (+11–13% faster coding, up to 86% draft acceptance on a 3090), plus a dynamic per-request supplement head (`STRATA_DF2_HEAD=dynamic`, capped at 512 non-base tokens, graph-capturable, with `dflash2_dyn_head_test`) and `terminal/tools/make_qwen4_draft_vocab.py` to build compact draft vocabularies. |
 | **DFlash2 + Prompt Lookup Switching** | Compares prompt-lookup continuations independently of DFlash2's first token by default (`STRATA_DF2_LOOKUP_INDEP=1`), sets the CUDA lookup-skip threshold to 6 (`STRATA_DF2_LOOKUP_SKIP=6`), and updates lookup priors with unit test coverage. |
+| **Qwen4 Reasoning-Loop Recovery** | Ports PR #8215 so `"reasoning_loop_recovery": "recover"` recognizes Qwen4's short system effort directive (`Reasoning effort is set to high/xhigh.`) and restarts looping thinking passes cleanly at low effort instead of burning the full budget. |
 | **RTX 3090 (`sm_86`) Optimizations** | Includes Alexey Fateev's `sm_86` decode, prefill, and MTP optimizations (`dfffa3ab3`) for `Qwen4-35B-A3B` on a single RTX 3090. |
 | **ComfyUI Elastic VRAM Auto-Wake** | Adds opt-in `comfy_gate_url` support in `terminal/serve/server.py` so incoming generation requests wake/grow back the expert cache after ComfyUI finishes rendering. |
 | **Live Local Console** | Adds `terminal/serve/local_console.py` and `terminal/serve/console_view.py` — an Inkling-style live terminal dashboard wrapping `server.py` with per-request status rows, VRAM resize logging, and automatic cache heal. |
@@ -46,9 +47,9 @@ cmake --build build-vision --target strata-vision -j 8
 
 ---
 
-## Reference Config (24 GB RTX 3090)
+## Reference Config (24 GB RTX 3090 + 32 GB System RAM)
 
-Daily-driver profile: Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` (40-layer trunk pack + DirectIO PLE shard), Q8 DFlash2 drafter (`--spec 8 --draft-conf 0.35`, `STRATA_DF2_HEAD=dynamic`), 256K INT8 KV cache (64K hot window in VRAM, rest in RAM), CPU-resident vision (`gpu: false`), and elastic VRAM (`--vram-elastic --vram-reserve-mib 1500`):
+Default profile tuned to fit comfortably on a **32 GB RAM** Windows PC (~6.6 GiB process working set / ~10.7 GiB total system RAM added, leaving ~20+ GiB free for Windows and apps) with **zero decode slowdown**: Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` (40-layer trunk pack + DirectIO SSD PLE shard), Q8 DFlash2 drafter (`--draft-tap block-input --spec 8 --draft-conf 0.35`, `STRATA_DF2_HEAD=dynamic`), complement-only host expert caching (`--resident-experts --ram-keep-gib 8`), 256K INT8 KV cache (64K hot window in VRAM, rest in RAM), bounded conversation cache (`2 GiB`), automatic thinking-loop recovery, CPU-resident vision (`gpu: false`), and elastic VRAM (`--vram-elastic --vram-reserve-mib 1500`):
 
 ```json
 {
@@ -56,8 +57,14 @@ Daily-driver profile: Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` (40-layer trunk pack + D
   "tokenizer": "<models-dir>/pack-trunk40/tokenizer",
   "model_name": "qwen4-35b-a3b-ud-iq4_xs",
   "drafting": "dflash2",
+  "reasoning_loop_recovery": "recover",
   "vram_elastic": true,
-  "comfy_gate_url": "http://127.0.0.1:8081",
+  "user_args": [
+    "--draft-model", "<models-dir>/qwen4-dflash2-q8.pack",
+    "--draft-tap", "block-input",
+    "--spec", "8",
+    "--draft-conf", "0.35"
+  ],
   "env": {
     "STRATA_DF2_HEAD": "dynamic",
     "STRATA_ARENA_FALLBACK_RESIDENT": "0"
@@ -70,13 +77,18 @@ Daily-driver profile: Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` (40-layer trunk pack + D
     "--ple-io", "direct",
     "--expert-profile", "<models-dir>/expert-profile-40x256.bin",
     "--expert-cache", "auto",
+    "--resident-experts",
+    "--ram-keep-gib", "8",
     "--prefill", "8192",
     "--max-context", "262144",
     "--kv", "int8",
     "--kv-resident", "65536",
-    "--prompt-cache", "12",
+    "--prompt-cache", "4",
+    "--conversation-cache-mib", "2048",
+    "--conversation-cache-slots", "2",
     "--draft", "dflash2",
     "--draft-model", "<models-dir>/qwen4-dflash2-q8.pack",
+    "--draft-tap", "block-input",
     "--draft-fallback", "none",
     "--mtp-draft-vocab", "<models-dir>/qwen4-draft-vocab-96k.bin",
     "--spec", "8",
@@ -95,6 +107,23 @@ Daily-driver profile: Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` (40-layer trunk pack + D
   }
 }
 ```
+
+*(Optional: if you use a ComfyUI VRAM gate on `:8081`, add `"comfy_gate_url": "http://127.0.0.1:8081"` at the top level.)*
+
+### RAM Tuning Knobs (32 GB vs. 64 GB RAM)
+
+Measured on a single RTX 3090 (24 GB) with `UD-IQ4_XS` (`256K` context, `64K` VRAM KV window):
+
+| Profile | Key RAM Flags | Process Working Set | Total System RAM Added | Host Expert Arena | Trade-off |
+| --- | --- | ---: | ---: | ---: | --- |
+| **32 GB RAM (Default above)** | `--resident-experts --ram-keep-gib 8 --prompt-cache 4 --conversation-cache-mib 2048 --conversation-cache-slots 2` | **~6.6 GiB** | **~10.7 GiB** | ~5.5 GiB *(complement only)* | Best all-around for 32 GB PCs — keeps full GPU speed while cutting RAM by ~70% vs. full arena. |
+| **Ultra-low RAM (GPU + SSD)** | `--ssd-experts --prompt-cache 4 --conversation-cache-mib 2048 --conversation-cache-slots 2` | **~6.0 GiB** | **~6.1 GiB** | **0 GiB** | Lowest RAM footprint, but any cold expert miss reads from NVMe (~30–40% slower when VRAM is shared with other apps). |
+| **64 GB+ RAM (Full Arena)** | Omit `--resident-experts` / `--ram-keep-gib` / `--conversation-cache-mib`, use `--prompt-cache 12` | **~21.8 GiB** | **~22.1 GiB** | ~16.3 GiB *(all experts in RAM)* | Keeps a full RAM copy of all experts for instant elastic-VRAM refills after ComfyUI + up to 8 GiB parked chat cache. |
+
+Other useful RAM/VRAM dials:
+- **`--ple-io direct`** *(default above)*: streams the 10.7 GiB n-gram table directly from NVMe with **0 GiB** RAM overhead (`ram` locks all 10.7 GiB in RAM).
+- **`--kv k8v4`** vs. **`--kv int8`**: cuts KV memory by ~23% (`816` vs. `1,056` B/token) if you want even tighter RAM/VRAM at 256K+.
+- **`--max-context 131072`**: halves pinned KV RAM from ~2.6 GiB (256K) to ~1.3 GiB (128K) on very tight systems.
 
 Launch with the live console wrapper from `terminal/`:
 
