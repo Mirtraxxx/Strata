@@ -1,18 +1,18 @@
 # Strata — RTX 3090 Qwen4-35B-A3B Fork
 
-> **Full disclosure:** This is a **vibe-coded fork** of [Niko1221/Strata](https://github.com/Niko1221/Strata) (branched from Qwen4 PR #7774 commit `8dcff736f`), tuned to run **Qwen4-35B-A3B** (`UD-IQ4_XS`) fast and reliably on a single **NVIDIA RTX 3090 (24 GB)** on Windows.
+> **Full disclosure:** This is a **vibe-coded fork** of [Niko1221/Strata](https://github.com/Niko1221/Strata), synced with upstream `main` at `209be8e61` and tuned to run **Qwen4-35B-A3B** (`UD-IQ4_XS`) fast and reliably on a single **NVIDIA RTX 3090 (24 GB)** on Windows.
 >
-> **Audit every change:** Fork commits sit cleanly on top of `8dcff736f`:
+> **Audit every change:** Compare the fork with upstream `main`:
 > ```sh
-> git log --oneline 8dcff736f..HEAD
-> git diff 8dcff736f..HEAD
+> git log --oneline origin/main..HEAD
+> git diff origin/main..HEAD
 > ```
 
 *(Upstream Strata documentation is preserved verbatim in [`README.upstream.md`](README.upstream.md). The older Qwen3.8-Flash-Next fork remains archived on the [`mine`](../../tree/mine) branch.)*
 
 ---
 
-## What's Different From Upstream (`8dcff736f`)
+## What's Different From Upstream `main`
 
 | Area | What This Fork Adds |
 | --- | --- |
@@ -20,6 +20,7 @@
 | **DFlash2 + Prompt Lookup Switching** | Compares prompt-lookup continuations independently of DFlash2's first token by default (`STRATA_DF2_LOOKUP_INDEP=1`), sets the CUDA lookup-skip threshold to 6 (`STRATA_DF2_LOOKUP_SKIP=6`), and updates lookup priors with unit test coverage. |
 | **Qwen4 Reasoning-Loop Recovery** | Ports PR #8215 so `"reasoning_loop_recovery": "recover"` recognizes Qwen4's short system effort directive (`Reasoning effort is set to high/xhigh.`) and restarts looping thinking passes cleanly at low effort instead of burning the full budget. |
 | **RTX 3090 (`sm_86`) Optimizations** | Includes Alexey Fateev's `sm_86` decode, prefill, and MTP optimizations (`dfffa3ab3`) for `Qwen4-35B-A3B` on a single RTX 3090. |
+| **Synced Upstream CUDA Features** | Includes upstream `main`'s fused Tensor Core prefill for UD-IQ4_XS, refined Q4_OPT defaults, and CUDA Loop support. |
 | **ComfyUI Elastic VRAM Auto-Wake** | Adds opt-in `comfy_gate_url` support in `terminal/serve/server.py` so incoming generation requests wake/grow back the expert cache after ComfyUI finishes rendering. |
 | **Live Local Console** | Adds `terminal/serve/local_console.py` and `terminal/serve/console_view.py` — an Inkling-style live terminal dashboard wrapping `server.py` with per-request status rows, VRAM resize logging, and automatic cache heal. |
 

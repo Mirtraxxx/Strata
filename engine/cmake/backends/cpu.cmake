@@ -84,6 +84,8 @@ if(STRATA_BUILD_TESTS)
   endif()
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
 
+  # which layer's tensor a DFlash2 tap row is taken from: --draft-tap output (the pinned packs) or block-input (the Qwen4 checkpoint), and a
+  # layer split's per-stage share and slot0 (header-only, CPU)
   add_executable(tap_plan_test tests/core/tap_plan_test.cpp)
   target_include_directories(tap_plan_test PRIVATE include)
   add_test(NAME tap_plan_test COMMAND tap_plan_test)
