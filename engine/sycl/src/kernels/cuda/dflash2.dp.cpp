@@ -188,6 +188,21 @@ constexpr int AS4 = 33;   // local row stride of the Q / K / V tiles in float4 (
 constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query] in float4 (36 floats)
 }
 
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                   const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+    if (causal || q_heads != kDf2Nh || kv_heads != kDf2Kv)
+        throw std::invalid_argument("df2_attention: the SYCL backend supports only its compile-time non-causal geometry");
+    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream, tag, epoch_ptr);
+}
+
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag,
+                   const int32_t* epoch_ptr, bool causal) {
+    if (causal) throw std::invalid_argument("df2_attention: causal block attention is not available in the SYCL backend");
+    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream, tag, epoch_ptr);
+}
+
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
                    int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr) {
     sycl::queue* qu = strata::q_of(stream);
@@ -698,6 +713,11 @@ void quant_rows_launch(sycl::queue* q, const float* x, int K, int ncols, int8_t*
 #ifndef DF2_Q4_AUTO
 #define DF2_Q4_AUTO(rows) ((rows) <= 1024 ? 40 : 41)   // SIMD16 pair kernels (bitwise the same results): 2 rows a lane for the big matrices, 1 for the 640-row ones
 #endif
+
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {
+    (void) prefer_tc;
+    df2_gemm(mats, n, xq, xd, n_in, ncols, stream);
+}
 
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > 8) throw std::invalid_argument("df2_gemm: unsupported shape");

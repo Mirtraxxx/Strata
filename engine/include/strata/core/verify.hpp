@@ -21,6 +21,8 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include "strata/core/tap_plan.hpp"
+
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
@@ -405,10 +407,10 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
-    /// DFlash2 (before init): keep the completed outputs of these layers (zero-based; the mean of the hc streams) for every row of
-    /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
+    /// DFlash2 (before init): keep output taps or the block input of the next layer for every row of each window in a device buffer,
+    /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
     /// verifiers only; STRATA_TAP_FILE (research dump) turns the same buffer on without this call.
-    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    void set_taps(const std::vector<int>& layers, tap_plan::Style style = tap_plan::Style::Output) { tap_req_ = layers; tap_style_ = style; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
     /// Batch windows tap too (default off: the graphs of --batch windows carry no tap kernels): the slot drafters of DFlash2 read rows of tap_dev().  Before init.
@@ -720,7 +722,8 @@ private:
     bool tap_on_ = false;
     bool tap_batch_ = false;                      ///< set_batch_taps
     std::vector<int> tap_req_;                    ///< set_taps
-    std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
+    tap_plan::Style tap_style_ = tap_plan::Style::Output;
+    std::vector<int> tap_layers_;                 ///< the actual layer IDs whose outputs or block inputs are captured
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]

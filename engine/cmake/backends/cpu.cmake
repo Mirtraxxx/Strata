@@ -83,6 +83,14 @@ if(STRATA_BUILD_TESTS)
     target_link_options(draft_policy_test PRIVATE /STACK:8388608)
   endif()
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
+
+  add_executable(tap_plan_test tests/core/tap_plan_test.cpp)
+  target_include_directories(tap_plan_test PRIVATE include)
+  add_test(NAME tap_plan_test COMMAND tap_plan_test)
+
+  add_executable(dflash2_attention_mode_test tests/core/dflash2_attention_mode_test.cpp)
+  target_include_directories(dflash2_attention_mode_test PRIVATE include)
+  add_test(NAME dflash2_attention_mode_test COMMAND dflash2_attention_mode_test)
   add_executable(window_rule_test src/spec/window_rule_test.cpp)   # which rule picks the window / whose q judges it, by the active draft source
   target_include_directories(window_rule_test PRIVATE include)
   add_test(NAME window_rule_test COMMAND window_rule_test)
