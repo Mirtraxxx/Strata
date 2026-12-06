@@ -486,7 +486,8 @@ def lift_reasoning_effort_arg(cfg: dict) -> None:
 
 # #1819: llama.cpp clients call the repetition penalty and its window repeat_penalty / repeat_last_n; they are the
 # same settings as repetition_penalty / penalty_last_n (the /props answer already reports them under those names)
-SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
+SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n",
+                    "think_temperature": "thinking_temperature"}
 
 
 def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
@@ -522,7 +523,8 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
 def sampling_defaults_from_config(cfg: dict) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
-    presence_penalty, repetition_penalty (also written repeat_penalty), frequency_penalty, penalty_last_n (also
+    presence_penalty, repetition_penalty (also written repeat_penalty), frequency_penalty, thinking_temperature
+    (also written think_temperature), penalty_last_n (also
     repeat_last_n), seed.  The request's own fields
     always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
     A bad value refuses to start the server (a typo'd config should not quietly change sampling); unknown keys
@@ -540,8 +542,12 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "temperature":
-            if not number or value < 0:
-                raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
+            if not number or not math.isfinite(float(value)) or value < 0:
+                raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a finite number >= 0 (0 = greedy)")
+            out[key] = float(value)
+        elif key == "thinking_temperature":
+            if not number or not math.isfinite(float(value)) or value < 0:
+                raise SystemExit(f"[strata] config sampling.thinking_temperature={value!r}: expected a finite number >= 0 (0 = off)")
             out[key] = float(value)
         elif key == "top_p":
             if not number or not 0 < value <= 1:
@@ -617,7 +623,10 @@ def check_request_sampling(req) -> None:
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
+    for alias, canon in SAMPLING_ALIASES.items():
+        if req.get(alias) is not None and req.get(canon) is None:
+            req[canon] = req[alias]
+    for key, integer in (("temperature", False), ("thinking_temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True), ("loop_passes", True), ("loop_cd_omega", False)):
         value = (req or {}).get(key)
@@ -640,6 +649,8 @@ def check_request_sampling(req) -> None:
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
         if not integer and not math.isfinite(float(value)):
             raise ValueError(f"{key}: a finite number")
+        if key == "thinking_temperature" and value < 0:
+            raise ValueError("thinking_temperature: a number >= 0 (0 = off)")
         if key == "loop_passes" and value < 1:
             raise ValueError("loop_passes: an integer >= 1")
     lct = (req or {}).get("loop_cd_thinking")

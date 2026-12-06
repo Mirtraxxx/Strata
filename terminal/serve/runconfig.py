@@ -10,6 +10,7 @@ used from the next start on.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from strata_control import atomic as _atomic_mod
 EDITABLE = [
     ("sampling.temperature", ("sampling", "num>=0"),
      "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, 0.7 not)"),
+    ("sampling.thinking_temperature", ("sampling", "num>=0"),
+     "Temperature used inside <think>...</think> spans before switching to sampling.temperature for the answer (0 or empty: off)"),
     ("sampling.top_p", ("sampling", "0<x<=1"), "Default top_p for requests that send none"),
     ("sampling.top_k", ("sampling", "1..64"), "Default top_k for requests that send none (1-64)"),
     ("sampling.min_p", ("sampling", "0<=x<=1"), "Default min_p for requests that send none"),
@@ -78,7 +81,7 @@ def view(cfg: dict, path: str | Path) -> dict:
 
 def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or (whole and v != int(v)) or \
-            (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
+            not math.isfinite(float(v)) or (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
         rng = f"{'more than' if lo_open else 'at least'} {lo:g}" + (f" and at most {hi:g}" if hi is not None else "")
         raise ValueError(f"{key}: expected a {'whole ' if whole else ''}number, {rng}, not {v!r}")
     return int(v) if whole else v

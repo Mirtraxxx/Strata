@@ -54,6 +54,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/serve_stop_bound.hpp"
+#include "strata/core/think_temp.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -779,6 +780,9 @@ struct Options {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
+    float think_temperature = -1.0f;
+    int32_t think_start_id = strata::core::ThinkTempState::kDefaultThinkStartId;
+    int32_t think_end_id = strata::core::ThinkTempState::kDefaultThinkEndId;
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
@@ -1319,6 +1323,8 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                 "  --think-temperature F  sample inside <think> at F, then return to --temperature (default off)\n"
+                 "  --think-ids START END  token IDs for <think> and </think> (default 248068 248069)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -4055,6 +4061,31 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+        else if (a == "--think-temperature") {
+            const char* raw = next("--think-temperature");
+            char* end = nullptr;
+            const float value = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(value) || value < 0.0f) {
+                std::fprintf(stderr, "--think-temperature requires a finite number >= 0\n");
+                return 2;
+            }
+            o.think_temperature = value;
+        }
+        else if (a == "--think-ids") {
+            auto parse_id = [](const char* raw, int32_t& id) {
+                char* end = nullptr;
+                const long long value = std::strtoll(raw, &end, 10);
+                if (end == raw || *end != '\0' || value < 0 || value > INT32_MAX) return false;
+                id = (int32_t) value;
+                return true;
+            };
+            const char* start = next("--think-ids");
+            const char* end = next("--think-ids");
+            if (!parse_id(start, o.think_start_id) || !parse_id(end, o.think_end_id)) {
+                std::fprintf(stderr, "--think-ids requires two token IDs in [0, 2147483647]\n");
+                return 2;
+            }
+        }
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -11069,6 +11100,10 @@ int main(int argc, char** argv) {
     sp.top_k = o.top_k;
     sp.top_p = o.top_p;
     sp.temperature = o.temperature;
+    strata::core::ThinkTempState cli_think_temp(sp.temperature, o.think_temperature, o.think_start_id,
+                                                o.think_end_id, sp.greedy || sp.temperature <= 0.0f);
+    cli_think_temp.init_from_prompt(o.tokens.data(), o.tokens.size());
+    sp.temperature = cli_think_temp.current_temp();
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
     if (!o.serve) {
@@ -19434,6 +19469,9 @@ int main(int argc, char** argv) {
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
             float req_temperature = 0.0f, req_top_p = 1.0f;
+            float req_think_temperature = o.think_temperature;
+            int32_t req_think_start_id = o.think_start_id, req_think_end_id = o.think_end_id;
+            std::string req_think_invalid_key;
             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
             unsigned long long req_seed = 0;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
@@ -19524,6 +19562,23 @@ int main(int argc, char** argv) {
                         }
                     }
                     else if (key == "temperature") req_temperature = fv;
+                    else if (key == "think_temperature") {
+                        const char* raw_value = tok.c_str() + eq + 1;
+                        char* value_end = nullptr;
+                        const float value = std::strtof(raw_value, &value_end);
+                        if (value_end == raw_value || *value_end != '\0' || !std::isfinite(value) || value < 0.0f)
+                            req_think_invalid_key = key;
+                        else req_think_temperature = value;
+                    }
+                    else if (key == "think_start_id" || key == "think_end_id") {
+                        const char* raw_value = tok.c_str() + eq + 1;
+                        int32_t value = 0;
+                        const auto parsed = std::from_chars(raw_value, raw_value + std::strlen(raw_value), value);
+                        if (parsed.ec != std::errc{} || parsed.ptr != raw_value + std::strlen(raw_value) || value < 0)
+                            req_think_invalid_key = key;
+                        else if (key == "think_start_id") req_think_start_id = value;
+                        else req_think_end_id = value;
+                    }
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
@@ -19564,6 +19619,11 @@ int main(int argc, char** argv) {
                     }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
+            }
+            if (!req_think_invalid_key.empty()) {
+                std::printf("ERR %s: expected a finite number >= 0 or token ID in [0, 2147483647]\n",
+                            req_think_invalid_key.c_str());
+                continue;
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
 #ifdef STRATA_WITH_LOOP
@@ -22172,6 +22232,11 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
+            strata::core::ThinkTempState req_think_temp(req_sp.temperature, req_think_temperature,
+                                                        req_think_start_id, req_think_end_id,
+                                                        req_sp.greedy || req_sp.temperature <= 0.0f);
+            req_think_temp.init_from_prompt(ids.data(), ids.size());
+            req_sp.temperature = req_think_temp.current_temp();
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -22566,6 +22631,7 @@ int main(int argc, char** argv) {
             bool pl_ran = false;
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
+                                  : req_think_temp.active ? "split thinking temperature"
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() ? "coupled draft sampling" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
@@ -23813,6 +23879,7 @@ int main(int argc, char** argv) {
                                                        outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1;
+                if (!merged) a = req_think_temp.trim_window_for_transition(outv.data(), a);
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a); }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -23885,6 +23952,14 @@ int main(int argc, char** argv) {
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                }
+                const bool think_transition = merged ? req_think_temp.advance(&outv[(size_t) a], 1)
+                                                     : req_think_temp.advance(outv.data(), a + 1);
+                if (think_transition && req_think_temp.active) {
+                    req_sp.temperature = req_think_temp.current_temp();
+                    ver.set_sampling(req_sp);
+                    if (pipe) ver_b.set_sampling(req_sp);
+                    if (use_mtp) mtp.set_draft_sampling(req_sp);
                 }
                 std::fflush(stdout);
                 ++rounds;
@@ -25257,7 +25332,11 @@ int main(int argc, char** argv) {
         // position and recording only from `n_prompt - 1` onward is what keeps the two cases from needing
         // separate handling - and the version that "obviously" only samples after the prompt loses exactly one
         // token's worth of conditioning.
-        if (pos >= n_prompt - 1) produced.push_back(next);
+        if (pos >= n_prompt - 1) {
+            produced.push_back(next);
+            if (cli_think_temp.advance(&next, 1) && cli_think_temp.active)
+                sp.temperature = cli_think_temp.current_temp();
+        }
         if ((int64_t) produced.size() >= o.max_new) break;
         if (o.stop_eos && pos >= n_prompt - 1 &&
             std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) break;
@@ -26046,6 +26125,7 @@ int main(int argc, char** argv) {
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
+            a = cli_think_temp.trim_window_for_transition(outv.data(), a);
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -26064,6 +26144,11 @@ int main(int argc, char** argv) {
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
+            }
+            if (cli_think_temp.advance(outv.data(), a + 1) && cli_think_temp.active) {
+                sp.temperature = cli_think_temp.current_temp();
+                ver.set_sampling(sp);
+                if (use_mtp) mtp.set_draft_sampling(sp);
             }
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();

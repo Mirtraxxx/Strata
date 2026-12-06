@@ -1576,6 +1576,11 @@ class StrataEngine:
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
+        tt = sampling.get("thinking_temperature", sampling.get("think_temperature"))
+        if (not hy4 and not inkling and not split and isinstance(t, (int, float)) and not isinstance(t, bool) and
+                math.isfinite(float(t)) and float(t) > 0.0 and isinstance(tt, (int, float)) and not isinstance(tt, bool) and
+                math.isfinite(float(tt)) and float(tt) > 0.0):
+            keys += f" think_temperature={float(tt)!r}"
         tp = sampling.get("top_p")
         if isinstance(tp, (int, float)) and float(tp) < 1.0:
             keys += f" top_p={float(tp)!r}"
