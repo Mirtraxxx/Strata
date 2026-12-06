@@ -7044,6 +7044,41 @@ class VisionCacheEviction(unittest.TestCase):
             self.assertFalse(first.exists())
 
 
+class ComfyGateWake(unittest.TestCase):
+    """The ComfyUI gate is opt-in and only wakes when the expert cache was shrunk."""
+
+    def service(self, url, cache=1024, full=4096):
+        import serve.server as server
+        svc = server.Service.__new__(server.Service)
+        svc.comfy_gate_url = url
+        svc.vram_reserve = 65536
+        svc.engine = SimpleNamespace(info={"vram": {
+            "expert_cache_mib": cache,
+            "expert_cache_full_mib": full,
+        }})
+        svc._gate_ask_lock = threading.Lock()
+        svc._gate_ask_done = None
+        svc._gate_ask_at = 0.0
+        return svc
+
+    def test_gate_is_called_only_when_configured_and_cache_is_shrunk(self):
+        import serve.server as server
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"status":"ready","cache_mib":4096,"cache_full_mib":4096}'
+        with mock.patch.object(server.urllib.request, "urlopen", return_value=response) as urlopen, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.service("")._ask_comfy_gate()
+            self.service("http://127.0.0.1:8081", cache=4096)._ask_comfy_gate()
+            urlopen.assert_not_called()
+
+            self.service("http://127.0.0.1:8081", cache=1024)._ask_comfy_gate()
+
+        urlopen.assert_called_once()
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "http://127.0.0.1:8081/gate/prepare")
+        self.assertEqual(request.get_method(), "POST")
+
+
 class BudgetOverRam(unittest.TestCase):
     """#1080: a RAM budget above what the PC has free is a warning at start, not silence and not a refusal."""
 
