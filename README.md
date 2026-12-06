@@ -118,13 +118,15 @@ Measured on a single RTX 3090 (24 GB) with `UD-IQ4_XS` (`256K` context, `64K` VR
 | Profile | Key RAM Flags | Process Working Set | Total System RAM Added | Host Expert Arena | Trade-off |
 | --- | --- | ---: | ---: | ---: | --- |
 | **32 GB RAM (Default above)** | `--resident-experts --ram-keep-gib 8 --prompt-cache 4 --conversation-cache-mib 2048 --conversation-cache-slots 2` | **~6.6 GiB** | **~10.7 GiB** | ~5.5 GiB *(complement only)* | Best all-around for 32 GB PCs — keeps full GPU speed while cutting RAM by ~70% vs. full arena. |
-| **Ultra-low RAM (GPU + SSD)** | `--ssd-experts --prompt-cache 4 --conversation-cache-mib 2048 --conversation-cache-slots 2` | **~6.0 GiB** | **~6.1 GiB** | **0 GiB** | Lowest RAM footprint, but any cold expert miss reads from NVMe (~30–40% slower when VRAM is shared with other apps). |
+| **Ultra-low RAM (Dedicated GPU + SSD)** | `--ssd-experts --prefill 1024 --no-prefill-borrow --kv-resident 32768 --prompt-cache 4 --conversation-cache-mib 2048 --conversation-cache-slots 2` *(+ `STRATA_OWNED_PRICE=exact`)* | **~2–6 GiB** | **~3–6 GiB** | **0 GiB** | Lowest RAM footprint and skips the arena boot wait; `--no-prefill-borrow` prevents prompt reads from evicting experts back to SSD (critical on SATA SSDs). Best only when no other heavy GPU app shares VRAM. |
 | **64 GB+ RAM (Full Arena)** | Omit `--resident-experts` / `--ram-keep-gib` / `--conversation-cache-mib`, use `--prompt-cache 12` | **~21.8 GiB** | **~22.1 GiB** | ~16.3 GiB *(all experts in RAM)* | Keeps a full RAM copy of all experts for instant elastic-VRAM refills after ComfyUI + up to 8 GiB parked chat cache. |
 
 Other useful RAM/VRAM dials:
 - **`--ple-io direct`** *(default above)*: streams the 10.7 GiB n-gram table directly from NVMe with **0 GiB** RAM overhead (`ram` locks all 10.7 GiB in RAM).
+- **`--prefill 1024 --no-prefill-borrow`** (with `STRATA_OWNED_PRICE=exact`): keeps a small permanent prefill buffer instead of borrowing VRAM from experts during prompt reads — eliminates multi-second SSD expert reloads on `--ssd-experts` / SATA SSD setups.
 - **`--kv k8v4`** vs. **`--kv int8`**: cuts KV memory by ~23% (`816` vs. `1,056` B/token) if you want even tighter RAM/VRAM at 256K+.
 - **`--max-context 131072`**: halves pinned KV RAM from ~2.6 GiB (256K) to ~1.3 GiB (128K) on very tight systems.
+- **`STRATA_CKPT_ASYNC=1`**: saves conversation checkpoints asynchronously in the background to shave turn-to-turn latency.
 
 Launch with the live console wrapper from `terminal/`:
 
