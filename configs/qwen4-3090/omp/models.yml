@@ -1,0 +1,41 @@
+# Oh My Pi (OMP) model config for local Strata Qwen4-35B-A3B on :8080
+# Copy to ~/.pi/agent/models.yml (or merge under providers.llamacpp.models).
+#
+# Key Qwen4-35B-A3B settings:
+# - contextWindow: 262144 (matches Strata 256K; with OMP's 75% compaction threshold,
+#   compacts cleanly around ~196K instead of constantly resetting at ~74K)
+# - maxTokens: 32768
+# - thinkingLevelMap:
+#   - high -> high (avoids secretly sending xhigh, which burns 2-3x reasoning tokens)
+#   - medium -> low (Qwen4's chat template removed `medium`; only off/low/high/xhigh exist)
+providers:
+  llamacpp:
+    baseUrl: http://127.0.0.1:8080/v1
+    api: openai-completions
+    apiKey: llama.cpp
+    compat:
+      supportsDeveloperRole: false
+      supportsReasoningEffort: true
+      thinkingFormat: qwen
+      qwenTemplateReasoningEffort: true
+    models:
+      - id: default
+        name: Qwen4-35B-A3B (Strata :8080)
+        reasoning: true
+        input:
+          - text
+          - image
+        contextWindow: 262144
+        maxTokens: 32768
+        cost:
+          input: 0
+          output: 0
+          cacheRead: 0
+          cacheWrite: 0
+        thinkingLevelMap:
+          minimal: low
+          low: low
+          medium: low
+          high: high
+          xhigh: xhigh
+          max: xhigh
